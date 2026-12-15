@@ -1,1 +1,4 @@
-A high-performance OLAP engine for schema-agnostic log analytics. Store structured logs instantly, query nested JSON fields, and run lightning-fast vector searches to extract deep, multi-dimensional insights.
+# vecbeam.github.io
+
+The temporary "coming soon" page at [vecbeam.com](https://vecbeam.com): one static `index.html`, served by GitHub
+Pages from `main`. `vecbeam/portal` replaces it later.
