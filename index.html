@@ -7,10 +7,27 @@
   <title>Vecbeam — coming soon</title>
   <meta name="description" content="Log analysis platform — schema-free, SIMD-fast, on-prem, cost-efficient.">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Exo+2:ital,wght@1,800&amp;family=Inter:wght@400;600&amp;display=swap">
+  <link rel="preload" href="fonts/exo2-800-italic-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/inter-variable-latin.woff2" as="font" type="font/woff2" crossorigin>
   <style>
+    /* Self-hosted so visitors' IPs don't go to Google: the latin subsets Google Fonts serves, licences in fonts/. */
+    @font-face {
+      font-family: "Exo 2";
+      font-style: italic;
+      font-weight: 800;
+      font-display: swap;
+      src: url("fonts/exo2-800-italic-latin.woff2") format("woff2");
+      unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+    }
+    /* One variable file serves both weights the page uses. */
+    @font-face {
+      font-family: Inter;
+      font-style: normal;
+      font-weight: 400 600;
+      font-display: swap;
+      src: url("fonts/inter-variable-latin.woff2") format("woff2");
+      unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+    }
     :root {
       --orange: #F04A00;
       --on-orange: #0B1220;
