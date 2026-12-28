@@ -1,0 +1,449 @@
+# vecbeam issue policy v3 (skill vcs-github, references/setup.md, step 5). Keeps this repository's issues at
+# exactly one status label, a closed issue at done (completed) or ignore (not planned), and the repository's labels to
+# those six (new, wait, active, stuck, done, ignore), known by name: a label created outside them is deleted, one of
+# them renamed or deleted is restored. Labels that were here before stay until the user's yes deletes them. While one of
+# the six is still here under its earlier name, status:<state>, it changes nothing. An issue's priority is no label, and
+# is not read here. Copied from the plugin as it is; change it only by copying a newer one.
+name: issue-policy
+
+on:
+  issues:
+    types: [opened, labeled, unlabeled, closed, reopened]
+  label:
+    types: [created, edited, deleted]
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  policy:
+    # Skipped, with no runner and nothing billed, when an issues event leaves its issue valid (one label, a status by
+    # name, alone or beside one earlier priority:<level> until the user prunes those, a closed one at its reason's), when
+    # the issue carries an earlier status:<state> (nothing changes until those are moved), or when it is an outsider's
+    # (not the owner's, a member's or a collaborator's): those are left as they are and read as data. Expressions
+    # compare names whatever their case, as GitHub does.
+    if: >-
+      github.event_name != 'issues'
+      || (contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association)
+        && !(contains(github.event.issue.labels.*.name, 'status:new')
+          || contains(github.event.issue.labels.*.name, 'status:wait')
+          || contains(github.event.issue.labels.*.name, 'status:active')
+          || contains(github.event.issue.labels.*.name, 'status:stuck')
+          || contains(github.event.issue.labels.*.name, 'status:done')
+          || contains(github.event.issue.labels.*.name, 'status:ignore'))
+        && ((github.event.action == 'reopened'
+            && (contains(github.event.issue.labels.*.name, 'done')
+              || contains(github.event.issue.labels.*.name, 'ignore')))
+          || !(github.event.issue.labels[2] == null
+            && ((contains(fromJSON('["new","wait","active","stuck","done","ignore"]'), github.event.issue.labels[0].name)
+                && (github.event.issue.labels[1] == null
+                  || contains(fromJSON('["priority:high","priority:medium","priority:low"]'), github.event.issue.labels[1].name)))
+              || (contains(fromJSON('["new","wait","active","stuck","done","ignore"]'), github.event.issue.labels[1].name)
+                && contains(fromJSON('["priority:high","priority:medium","priority:low"]'), github.event.issue.labels[0].name)))
+            && (github.event.issue.state == 'open'
+              || ((github.event.issue.state_reason == 'not_planned' || github.event.issue.state_reason == 'duplicate')
+                && contains(github.event.issue.labels.*.name, 'ignore'))
+              || (github.event.issue.state_reason != 'not_planned' && github.event.issue.state_reason != 'duplicate'
+                && contains(github.event.issue.labels.*.name, 'done'))))))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    concurrency:
+      group: issue-policy-${{ github.event_name == 'issues' && format('issue-{0}', github.event.issue.number) || github.event_name == 'label' && format('label-{0}', github.event.label.name) || 'sweep' }}
+      cancel-in-progress: false
+      # Up to 100 pending runs per group, run one at a time, oldest first as far as GitHub keeps the order. Without
+      # it a group keeps one pending run and a newer one cancels it: a status label deleted and created again would
+      # lose its sweep, a reopened issue its repair (#76).
+      queue: max
+    steps:
+      - name: Apply the issue label policy
+        shell: sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ENTERPRISE_TOKEN: ${{ github.token }}
+          SERVER: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          NUMBER: ${{ github.event.issue.number }}
+          ADDED: ${{ github.event.action == 'labeled' && github.event.label.name || '' }}
+          NAME: ${{ github.event.label.name }}
+          FROM: ${{ github.event.changes.name.from }}
+        run: |
+          set -eu
+          # >>> vecbeam issue policy v3
+          # The issue label policy, one block byte for byte the same here and in issue-policy.yml (tests/hooks/contracts.bats
+          # compares them, indentation aside). Needs gh and jq. Every _vecbeam_policy_ function takes the host and owner/name apart,
+          # as GitHub Actions knows them, and prints what it changed, one line each. The rules name the six states; each has one
+          # label, the state's own word, known by its name alone, whatever its case. An issue's priority is no label, so nothing
+          # here reads or sets one. While the repository has a label under an earlier name (status:<state>), nothing is changed.
+          _VECBEAM_POLICY_VERSION=3
+
+          # The six labels' names, by state.
+          _VECBEAM_POLICY_MAP='{"new":"new","wait":"wait","active":"active","stuck":"stuck","done":"done","ignore":"ignore"}'
+
+          # Prints the six roles: the state, its color and its description, tab-separated.
+          _vecbeam_policy_roles() {
+            printf '%s\t%s\t%s\n' \
+              new FFFFFF 'Not started: no agent has worked on it yet' \
+              wait FBCA04 "No agent running; the next move is a person's" \
+              active 1D76DB 'An agent or the main session is working on it right now' \
+              stuck D93F0B 'Waiting on a dependency: an issue, a PR, an outside service or fact' \
+              'done' 0E8A16 'Ready to merge while open; merged when closed' \
+              ignore 6E7781 'Closed without being built'
+          }
+
+          # Prints the six labels, the only ones a repository has: name, color, description and state, tab-separated.
+          _vecbeam_policy_labels() {
+            _vecbeam_policy_roles | jq -rR --argjson map "$_VECBEAM_POLICY_MAP" 'split("\t") as [$state, $color, $text]
+              | [$map[$state], $color, $text, $state] | @tsv'
+          }
+
+          # _vecbeam_policy_name <state>: the label the map gives that state.
+          _vecbeam_policy_name() {
+            _vecbeam_policy_labels | awk -F '\t' -v state="$1" '$4 == state { print $1 }'
+          }
+
+          # Exit 0 when the name is one of the six, whatever its case: GitHub's label names are unique that way.
+          _vecbeam_policy_is_label() {
+            _vecbeam_policy_labels | cut -f 1 | grep -qxiF -- "$1"
+          }
+
+          # _vecbeam_policy_encode <name>: the label name as one path segment, its dots encoded too, so no name is . or ..
+          _vecbeam_policy_encode() {
+            jq -rn --arg name "$1" '$name | @uri | gsub("\\."; "%2E")'
+          }
+
+          # _vecbeam_policy_writers <host> <owner/name> <file>: writes the logins that can write to the repository to <file>, one a
+          # line, from one paginated list the owner controls (permission=push), never one question per author (a count outsiders
+          # control). An organization member whose membership is private reads as CONTRIBUTOR or NONE to the token; this list
+          # names them. Exit 0 read; 3 GitHub refused the token the list (403 or 404): nobody is trusted beyond the association,
+          # and the check says so (writers unknown); 1 any other failure, never "not a writer". The list goes to jq as a file:
+          # a long one would exceed the limit on one argument.
+          _vecbeam_policy_writers() (
+            set -eu
+            answer=$(mktemp) || exit 1
+            trap 'rm -f "$answer"' EXIT
+            if gh api --hostname "$1" --paginate "repos/$2/collaborators?affiliation=all&permission=push&per_page=100" \
+              --jq '.[] | select(.permissions.push) | .login' >"$3" 2>"$answer"; then
+              exit 0
+            fi
+            # A rate limit also answers 403: that one is a failure to retry later, not a refusal.
+            if grep -q 'HTTP 40[34]' "$answer" && ! grep -qi 'rate limit' "$answer"; then
+              : >"$3"
+              exit 3
+            fi
+            cat "$answer" >&2
+            exit 1
+          )
+
+          # _vecbeam_policy_needs_writers: issue objects in; exit 0 when one is by a non-member with a login, so the list is needed.
+          _vecbeam_policy_needs_writers() {
+            [ -n "$(jq -r --argjson map "$_VECBEAM_POLICY_MAP" "$_VECBEAM_POLICY_DEFS"'select(member | not) | .user.login // empty' | head -n 1)" ]
+          }
+
+          # _vecbeam_policy_mark <writers-file>: issue objects in, the same out, one per line; an issue by a non-member the list
+          # names marked COLLABORATOR. A bot's or an app's issue is never on it, so it stays an outsider's.
+          _vecbeam_policy_mark() {
+            jq -c --rawfile writers "$1" '($writers | split("\n") | map(select(. != ""))) as $writers
+              | (.user.login // "") as $login
+              | if $login != "" and ($writers | index($login)) != null then .author_association = "COLLABORATOR" else . end'
+          }
+
+          # The jq definitions the programs below share, given the map as $map: each state's label, the six, the open states', the
+          # status a closed issue's reason gives, the state a label stands for (by its name, whatever its case), a label's name as
+          # the six have it (norm: its earlier name, status:<state>, too), whether a name is such an earlier one, a list with each
+          # value once, in order, and whether the issue's author is the owner, a member or a collaborator: the policy labels only
+          # those issues; anyone else's (an outsider's, on a public repository) is left as it is, reported, and read as data.
+          _VECBEAM_POLICY_DEFS='
+          def st($r): $map[$r];
+          def statuses: ["new", "wait", "active", "stuck", "done", "ignore"] | map(st(.));
+          def open_statuses: ["new", "wait", "active", "stuck"] | map(st(.));
+          def closed_status: if .state_reason == "not_planned" or .state_reason == "duplicate" then st("ignore")
+            else st("done") end;
+          def status_of: . as $n | first($map | to_entries[] | select(.value == $n) | .key) // null;
+          def norm: . as $n | (ascii_downcase | ltrimstr("status:")) as $s
+            | first(statuses[] | select(ascii_downcase == $s)) // $n;
+          def label_status: .name | norm | status_of;
+          def earlier: (ascii_downcase | startswith("status:")) and norm != .;
+          def once: reduce .[] as $x ([]; if any(.[]; . == $x) then . else . + [$x] end);
+          def closed_role: if .state_reason == "not_planned" or .state_reason == "duplicate" then "ignore" else "done" end;
+          def member: (.author_association // "") | IN("OWNER", "MEMBER", "COLLABORATOR");
+          '
+
+          # One issue in, its finding lines out: #<n>, the rule and its labels, tab-separated. An open outsider's issue is one
+          # line, outsider; a closed one, none. A closed issue at one status not its close reason's is closed-at that state;
+          # at several, none of them its close reason's, closed-at each of new, wait, active and stuck it has (no events are
+          # read here, so not only the one a repair keeps).
+          _VECBEAM_POLICY_FIND='
+          [.labels[] | {name, s: label_status}] as $l
+          | [$l[].name] as $names
+          | ([$l[] | .s // empty] | once) as $s
+          | closed_role as $c
+          | (if member | not then (if .state == "open" then ["outsider"] else [] end)
+             else
+             [ (if any($l[]; .s == null) then "extra-label" else empty end),
+               (if ($s | length) == 0 then "no-status" elif ($s | length) > 1 then "many-status" else empty end),
+               (if .state == "closed" and ($s | length) == 1 and $s[0] != $c then "closed-at-" + $s[0]
+               elif .state == "closed" and ($s | length) > 1 and all($s[]; . != $c)
+                 then $s[] | select(IN("new", "wait", "active", "stuck")) | "closed-at-" + .
+               else empty end),
+               (if .state == "open" and $s == ["ignore"] then "open-at-ignore" else empty end) ]
+             end) as $rules
+          | .number as $n
+          | $rules[] | "#\($n)\t\(.)\t\($names | join(","))"'
+
+          # One issue in (with $events, its labeled and unlabeled events in order, $added, the label an event just added, and
+          # $event, the action or sweep), its target out: {labels, close, changed, was, closed_from, closed_label}. Only the
+          # status changes; a label outside the six stays until the user's yes deletes it (github_labels_prune). The only status
+          # is kept; of several, the one just added, else the one labeled last; of none, the one whose last event is "labeled"
+          # (its label was deleted, so it fell off; the latest in event order), else new. A closed issue's status is its
+          # close reason's; an issue reopened at done or ignore is new; an open issue at ignore is closed, in a sweep only.
+          # closed_from: the one state a closed issue was kept at, when that is new, wait, active or stuck, else ""; closed_label
+          # its label. A label or an event naming one of the six in another case, or by its earlier name, reads as it (norm).
+          _VECBEAM_POLICY_TARGET='
+          ($events | map(.label.name |= norm)) as $events
+          | [.labels[].name | norm] as $names
+          | ($names | map(select(IN(statuses[]))) | once) as $s
+          | ($names | map(select(IN(statuses[]) | not))) as $other
+          | (if ($s | length) == 1 then $s[0]
+             elif ($s | length) > 1 then
+               if ($added | IN($s[])) then $added
+               else ([$events[] | select(.event == "labeled") | .label.name | select(IN($s[]))] | last) // ($s | sort | first)
+               end
+             else
+               ([$events | to_entries[] | select(.value.label.name | IN(statuses[]))] | group_by(.value.label.name)
+                 | map(max_by(.key)) | map(select(.value.event == "labeled")) | max_by(.key) | .value.label.name) // st("new")
+             end) as $kept
+          | (if .state == "closed" then closed_status
+             elif $event == "reopened" and ($kept | IN(st("done"), st("ignore"))) then st("new")
+             else $kept end) as $status
+          | ((.state == "closed" and ($s | length) > 0 and ($kept | IN(open_statuses[])))) as $from
+          | { labels: ([$status] + $other),
+              close: (.state == "open" and $status == st("ignore") and $event == "sweep"),
+              changed: ($s != [$status]),
+              was: $names,
+              closed_from: (if $from then $kept | status_of else "" end),
+              closed_label: (if $from then $kept else "" end) }
+          '
+
+          # _vecbeam_policy_made <host> <owner/name> <name>: after a create that failed, exit 0 when another run made it meanwhile
+          # (the label is there now), else 1.
+          _vecbeam_policy_made() (
+            set -eu
+            encoded=$(_vecbeam_policy_encode "$3") || exit 1
+            gh api --hostname "$1" "repos/$2/labels/$encoded" --jq .name >/dev/null 2>&1 || exit 1
+            printf 'label %s: made by another run\n' "$3"
+          )
+
+          # _vecbeam_policy_earlier <host> <owner/name>: prints each label of the repository under an earlier name of the six,
+          # status:<state>, one a line. While it prints any, the statuses are not moved yet: the policy's entries (the three
+          # functions that change the repository's labels) change nothing and exit 3.
+          _vecbeam_policy_earlier() (
+            set -eu
+            names=$(gh api --hostname "$1" --paginate "repos/$2/labels?per_page=100" --jq '.[].name') || exit 1
+            printf '%s\n' "$names" | jq -rR --argjson map "$_VECBEAM_POLICY_MAP" "$_VECBEAM_POLICY_DEFS"'select(earlier)' || exit 1
+          )
+
+          # _vecbeam_policy_ensure <host> <owner/name> [names]: brings the six to the policy. For each: the label of that name,
+          # whatever its case, gets the name's case, the color and the description; else it is created. With names, only a missing
+          # one or a name in other case is set: nothing else (an older issue-policy.yml would set the rest back). Exit 1 when
+          # GitHub refuses, 3 beside an earlier label. A label whose name holds a control character or a backslash is never one of
+          # the six.
+          _vecbeam_policy_ensure() (
+            set -eu
+            host=$1
+            repo=$2
+            only_names=${3:-}
+            tab=$(printf '\t')
+            earlier=$(_vecbeam_policy_earlier "$host" "$repo") || exit 1
+            [ -z "$earlier" ] || exit 3
+            labels=$(_vecbeam_policy_labels) || exit 1
+            have=$(gh api --hostname "$host" --paginate "repos/$repo/labels?per_page=100" \
+              --jq '.[] | select(.name | test("[[:cntrl:]\\\\]") | not)
+                | [.name, (.color | ascii_upcase), (.description // "" | if test("[[:cntrl:]\\\\]") then "" else . end)] | @tsv') \
+              || exit 1
+            printf '%s\n' "$labels" | while IFS=$tab read -r name color description _; do
+              # GitHub's label names are unique whatever their case: New is renamed, not created beside.
+              same=$(printf '%s\n' "$have" | awk -F '\t' -v name="$name" 'tolower($1) == tolower(name) { print; exit }')
+              if [ -n "$same" ]; then
+                current=$(printf '%s\n' "$same" | cut -f 1)
+                [ "$same" != "$name$tab$color$tab$description" ] || continue
+                [ -z "$only_names" ] || [ "$current" != "$name" ] || continue
+                encoded=$(_vecbeam_policy_encode "$current") || exit 1
+                gh api --hostname "$host" -X PATCH "repos/$repo/labels/$encoded" -f new_name="$name" -f color="$color" \
+                  -f description="$description" >/dev/null || exit 1
+                printf 'label %s: name, color and description set\n' "$name"
+              elif gh api --hostname "$host" -X POST "repos/$repo/labels" -f name="$name" -f color="$color" \
+                -f description="$description" >/dev/null; then
+                printf 'label %s: created\n' "$name"
+              else
+                _vecbeam_policy_made "$host" "$repo" "$name" || exit 1
+              fi
+            done
+          )
+
+          # _vecbeam_policy_repair <host> <owner/name> <issue> <event> [<label-just-added>]: brings one issue's status to the
+          # policy, in one PUT of its labels, with a comment saying what changed: after the PUT on an open issue, before
+          # it on a closed one kept at new, wait, active or stuck (then also printing "#<n>: closed at <state>"). <event> is
+          # the issues event's action, or sweep. A pull request and an outsider's issue are left alone. Every write checks its
+          # own status: a caller that tests this function turns set -e off inside it.
+          _vecbeam_policy_repair() (
+            set -eu
+            host=$1
+            repo=$2
+            issue=$3
+            event=$4
+            added=${5:-}
+            path=repos/$repo/issues/$issue
+            _vecbeam_policy_labels >/dev/null || exit 1
+            info=$(gh api --hostname "$host" "$path") || exit 1
+            [ "$(printf '%s' "$info" | jq -r 'has("pull_request")')" = false ] || exit 0
+            if [ "$(printf '%s' "$info" | jq -r --argjson map "$_VECBEAM_POLICY_MAP" "$_VECBEAM_POLICY_DEFS"'member')" != true ]; then
+              login=$(printf '%s' "$info" | jq -r '.user.login // ""') || exit 1
+              [ -n "$login" ] || exit 0
+              # A sweep has read the list once already (its own file); on its own, a repair reads it.
+              writers=${_VECBEAM_POLICY_WRITERS_FILE:-}
+              if [ -z "$writers" ]; then
+                writers=$(mktemp) || exit 1
+                trap 'rm -f "$writers"' EXIT
+                _vecbeam_policy_writers "$host" "$repo" "$writers" || [ "$?" -eq 3 ] || exit 1
+              fi
+              grep -qxF -- "$login" "$writers" || exit 0
+            fi
+            events=$(gh api --hostname "$host" --paginate "$path/events?per_page=100" \
+              --jq '.[] | select(.event == "labeled" or .event == "unlabeled") | {event, created_at, label: {name: .label.name}}') \
+              || exit 1
+            events=$(printf '%s\n' "$events" | jq -cs .) || exit 1
+            target=$(printf '%s' "$info" | jq -c --argjson map "$_VECBEAM_POLICY_MAP" --argjson events "$events" --arg added "$added" \
+              --arg event "$event" "$_VECBEAM_POLICY_DEFS$_VECBEAM_POLICY_TARGET") || exit 1
+            if [ "$(printf '%s' "$target" | jq -r .changed)" = true ]; then
+              # A label outside the six deleted since the issue was read is not named again: the PUT would bring it back.
+              if [ "$(printf '%s' "$target" | jq '.labels | length')" -gt 1 ]; then
+                names=$(gh api --hostname "$host" --paginate "repos/$repo/labels?per_page=100" --jq '.[].name') || exit 1
+                names=$(printf '%s\n' "$names" | jq -R . | jq -cs .) || exit 1
+                target=$(printf '%s' "$target" | jq -c --argjson names "$names" '.labels |= .[:1] + (.[1:] | map(select(IN($names[]))))') \
+                  || exit 1
+              fi
+              # Label names are anyone's text: a control character is shown as ?, in the comment and on stdout.
+              change=$(printf '%s' "$target" | jq -r 'def shown: map(gsub("[[:cntrl:]]"; "?")) | join(",");
+                "\(.was | shown | if . == "" then "none" else . end) to \(.labels | shown)"') || exit 1
+              from=$(printf '%s' "$target" | jq -r .closed_from) || exit 1
+              state=$(printf '%s' "$info" | jq -r .state) || exit 1
+              if [ "$state" = closed ] && [ -n "$from" ]; then
+                label=$(printf '%s' "$target" | jq -r .closed_label) || exit 1
+                done_label=$(_vecbeam_policy_name 'done') || exit 1
+                ignore_label=$(_vecbeam_policy_name ignore) || exit 1
+                # Said before the labels change: a refused comment leaves the issue as it was, for the next run to repair.
+                gh api --hostname "$host" -X POST "$path/comments" -f body="Issue label policy: this issue was closed at $label, so the labels went from $change.
+          A closed issue is at $done_label (completed) or $ignore_label (not planned). If its work isn't finished, reopen it." >/dev/null || exit 1
+              fi
+              printf '%s' "$target" | jq -c '{labels}' | gh api --hostname "$host" -X PUT "$path/labels" --input - >/dev/null \
+                || exit 1
+              printf '#%s: labels %s\n' "$issue" "$change"
+              if [ "$state" = open ]; then
+                gh api --hostname "$host" -X POST "$path/comments" -f body="Issue label policy: the labels went from $change.
+          An issue has exactly one status." >/dev/null || exit 1
+              elif [ -n "$from" ]; then
+                printf '#%s: closed at %s\n' "$issue" "$from"
+              fi
+            fi
+            if [ "$(printf '%s' "$target" | jq -r .close)" = true ]; then
+              gh api --hostname "$host" -X PATCH "$path" -f state=closed -f state_reason=not_planned >/dev/null || exit 1
+              printf '#%s: open at ignore, closed as not planned\n' "$issue"
+            fi
+          )
+
+          # _vecbeam_policy_label <host> <owner/name> <action> <name> [<old-name>]: keeps the repository's labels the six after a
+          # label event: a label created outside them is deleted, one of them renamed is renamed back, one changed is reset, and
+          # one deleted is created again and put back on the issues it fell off (a sweep). A label that already existed is never
+          # deleted here, whatever an edit does to it: only the user's yes deletes it (github_labels_prune). Exit 3 beside an
+          # earlier label.
+          _vecbeam_policy_label() (
+            set -eu
+            host=$1
+            repo=$2
+            action=$3
+            name=$4
+            from=${5:-}
+            earlier=$(_vecbeam_policy_earlier "$host" "$repo") || exit 1
+            [ -z "$earlier" ] || exit 3
+            encoded=$(_vecbeam_policy_encode "$name") || exit 1
+            if [ "$action" = created ] && { [ "$name" = . ] || [ "$name" = .. ]; }; then
+              printf 'label %s: not deleted, a name no path can hold; the user deletes it in the web UI\n' "$name"
+            elif [ "$action" = created ] && ! _vecbeam_policy_is_label "$name"; then
+              gh api --hostname "$host" -X DELETE "repos/$repo/labels/$encoded" >/dev/null || exit 1
+              printf 'label %s: deleted, created outside the six\n' "$name"
+            elif [ "$action" = edited ] && { [ "$name" = . ] || [ "$name" = .. ]; }; then
+              # No path holds the name: the user renames it in the web UI. The sweep recreates the one it was and puts it
+              # back on the issues that carried it.
+              printf 'label %s: not renamed back through a path; the user renames it in the web UI\n' "$name"
+              _vecbeam_policy_sweep "$host" "$repo" || exit $?
+              exit 0
+            elif [ "$action" = edited ] && [ -n "$from" ] && [ "$from" != "$name" ] && _vecbeam_policy_is_label "$from"; then
+              if answer=$(gh api --hostname "$host" -X PATCH "repos/$repo/labels/$encoded" -f new_name="$from" 2>&1 >/dev/null); then
+                printf 'label %s: renamed back to %s\n' "$name" "$from"
+              elif printf '%s\n' "$answer" | grep -q 'HTTP 422'; then
+                # The name is back already (an issue's repair recreated it): this one is now outside the six, for the prune.
+                printf 'label %s: not renamed back to %s; it stays outside the six until the user prunes it\n' "$name" "$from"
+              else
+                printf '%s\n' "$answer" >&2
+                exit 1
+              fi
+            elif [ "$action" = deleted ] && _vecbeam_policy_is_label "$name"; then
+              # Deleting it took it off every issue: the sweep recreates it and gives each issue its status back.
+              _vecbeam_policy_sweep "$host" "$repo" || exit $?
+              exit 0
+            fi
+            _vecbeam_policy_ensure "$host" "$repo" || exit $?
+          )
+
+          # _vecbeam_policy_sweep <host> <owner/name> [names]: the six labels (with names, only the missing ones: _vecbeam_policy_ensure),
+          # then every issue that breaks the policy brought to it. Exit 3 beside an earlier label, by that function's look.
+          _vecbeam_policy_sweep() (
+            set -eu
+            host=$1
+            repo=$2
+            # Never a list from the caller's environment: only the one read here.
+            _VECBEAM_POLICY_WRITERS_FILE=''
+            _vecbeam_policy_ensure "$host" "$repo" ${3:+"$3"} || exit $?
+            issues=$(gh api --hostname "$host" --paginate "repos/$repo/issues?state=all&per_page=100" \
+              --jq '.[] | select(has("pull_request") | not)') || exit 1
+            if printf '%s\n' "$issues" | _vecbeam_policy_needs_writers; then
+              _VECBEAM_POLICY_WRITERS_FILE=$(mktemp) || exit 1
+              trap 'rm -f "$_VECBEAM_POLICY_WRITERS_FILE"' EXIT
+              _vecbeam_policy_writers "$host" "$repo" "$_VECBEAM_POLICY_WRITERS_FILE" || [ "$?" -eq 3 ] || exit 1
+              issues=$(printf '%s\n' "$issues" | _vecbeam_policy_mark "$_VECBEAM_POLICY_WRITERS_FILE") || exit 1
+            fi
+            # Only issues with a status to fix: one whose only finding is a label outside the six waits for the prune, and costs
+            # no reads until then.
+            numbers=$(printf '%s\n' "$issues" | jq -r --argjson map "$_VECBEAM_POLICY_MAP" "$_VECBEAM_POLICY_DEFS$_VECBEAM_POLICY_FIND" \
+              | awk -F '\t' '$2 != "outsider" && $2 != "extra-label" { print $1 }' | sort -u) || exit 1
+            for number in $numbers; do
+              _vecbeam_policy_repair "$host" "$repo" "${number#\#}" sweep || exit 1
+            done
+          )
+          # <<< vecbeam issue policy
+
+          # Exit 3 is an entry of the block that changed nothing, beside an earlier status label: no failure.
+          trap '[ "$?" -ne 3 ] || {
+            echo "::notice::this repository still has an earlier status label (status:<state>), so nothing is changed"
+            exit 0
+          }' EXIT
+          # The writers list is only ever the one this run reads.
+          unset _VECBEAM_POLICY_WRITERS_FILE
+          host=${SERVER#https://}
+          case $EVENT in
+            issues)
+              # The labels a request sets arrive as several events: act on the state after them. A label missing is
+              # made first, so the repair never writes one bare.
+              sleep 5
+              _vecbeam_policy_ensure "$host" "$REPO" names
+              _vecbeam_policy_repair "$host" "$REPO" "$NUMBER" "$ACTION" "$ADDED"
+              ;;
+            label) _vecbeam_policy_label "$host" "$REPO" "$ACTION" "$NAME" "$FROM" ;;
+            *) _vecbeam_policy_sweep "$host" "$REPO" ;;
+          esac
